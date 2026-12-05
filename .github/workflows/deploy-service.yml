@@ -25,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: production-deploy
@@ -61,6 +62,25 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"
 
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Copy image to the server
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          SERVICE: ${{ inputs.service }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE"
+          docker save "$IMAGE" -o image.tar
+          scp -i "$HOME/.ssh/deploy_key" -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            image.tar "$DEPLOY_USER@$DEPLOY_HOST:/tmp/mydata-deploy-${SERVICE}.tar"
+
       - name: Prepare service override
         env:
           SERVICE: ${{ inputs.service }}
@@ -91,10 +111,12 @@ jobs:
           SERVICE: ${{ inputs.service }}
           IMAGE: ${{ inputs.image }}
         run: |
-          printf '%s' "$GHCR_TOKEN" | ssh -i "$HOME/.ssh/deploy_key" \
-            -o StrictHostKeyChecking=yes -o BatchMode=yes \
-            "$DEPLOY_USER@$DEPLOY_HOST" \
-            "docker login ghcr.io --username '$GHCR_USERNAME' --password-stdin"
+          if [ -n "$GHCR_TOKEN" ]; then
+            printf '%s' "$GHCR_TOKEN" | ssh -i "$HOME/.ssh/deploy_key" \
+              -o StrictHostKeyChecking=yes -o BatchMode=yes \
+              "$DEPLOY_USER@$DEPLOY_HOST" \
+              "docker login ghcr.io --username '$GHCR_USERNAME' --password-stdin" || true
+          fi
 
           ssh -i "$HOME/.ssh/deploy_key" \
             -o StrictHostKeyChecking=yes -o BatchMode=yes \
@@ -102,10 +124,22 @@ jobs:
             "DEPLOY_PATH='$DEPLOY_PATH' SERVICE='$SERVICE' IMAGE='$IMAGE' bash -s" <<'REMOTE'
           set -eu
           cd "$DEPLOY_PATH"
+          image_tar="/tmp/mydata-deploy-${SERVICE}.tar"
+          if [ -s "$image_tar" ]; then
+            docker load -i "$image_tar"
+            rm -f "$image_tar"
+          fi
           image_variable=$(printf '%s' "$SERVICE" | tr '[:lower:]-' '[:upper:]_')_IMAGE
           export "$image_variable=$IMAGE"
           [ -f service.env ] && cp service.env service.env.previous || true
-          mv service.env.next service.env
+          if [ -f service.env ]; then
+            grep -v "^${image_variable}=" service.env > service.env.tmp || true
+            cat service.env.next >> service.env.tmp
+            mv service.env.tmp service.env
+            rm -f service.env.next
+          else
+            mv service.env.next service.env
+          fi
 
           compose() {
             args=(--env-file .env)
@@ -126,7 +160,11 @@ jobs:
           }
           trap rollback ERR
 
-          compose pull "$SERVICE"
+          if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "Using image already loaded on the server"
+          else
+            compose pull "$SERVICE"
+          fi
           compose up -d --no-deps "$SERVICE"
 
           container=$(compose ps -q "$SERVICE")
